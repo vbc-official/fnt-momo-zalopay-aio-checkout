@@ -1,0 +1,65 @@
+---
+name: fnt-momo-zalopay-aio-checkout
+description: >-
+  Kích hoạt khi: Cần bổ sung phương thức thanh toán ví điện tử MoMo và ZaloPay cho website, mobile web hoặc ứng dụng di động iOS/Android. Thiết kế kiến trúc tích hợp thanh toán ví điện tử MoMo (All-in-One Payment API v2) và ZaloPay (Create Order API v2), xử lý chữ ký HMAC-SHA256, deeplink/app-to-app trên mobile và callback IPN an toàn. Đầu ra: PaymentService với MoMoAdapter và ZaloPayAdapter hỗ trợ đầy đủ create, callback, query, refund.
+---
+
+# Tích hợp thanh toán ví điện tử MoMo và ZaloPay cho Web/App
+
+> **Nhóm chuyên môn:** Tích hợp Web/App & Fintech Việt Nam | **Repository:** `vbc-official/fnt-momo-zalopay-aio-checkout`
+
+## 1. Khi nào kích hoạt
+- Cần bổ sung phương thức thanh toán ví điện tử MoMo và ZaloPay cho website, mobile web hoặc ứng dụng di động iOS/Android.
+- Cần chuẩn hóa lớp Payment Gateway Abstraction để gọi chung nhiều ví điện tử khác nhau mà không làm rối code nghiệp vụ đơn hàng.
+- Cần xử lý luồng chuyển ứng dụng (App-to-App / Deeplink) trên điện thoại và quay lại app mượt mà sau khi thanh toán.
+
+## 2. Căn cứ pháp lý & Chuẩn nghiệp vụ
+- Đặc tả kỹ thuật MoMo Payment API v2 (captureWallet / payWithMethod) ký bằng HMAC-SHA256 với secretKey.
+- Đặc tả kỹ thuật ZaloPay Gateway API v2 (mac tạo bằng HMAC-SHA256 với key1 cho request và key2 để xác minh callback).
+- Quy định về giao dịch thanh toán trung gian và đối soát hoàn tiền (Refund API) của Ngân hàng Nhà nước Việt Nam.
+
+## 3. Dữ liệu đầu vào cần thu thập
+| Thông tin cần có | Mô tả & Yêu cầu cụ thể |
+| :--- | :--- |
+| **Thông tin đối tác MoMo** | partnerCode, accessKey, secretKey (cho UAT và Production), redirectUrl và ipnUrl. |
+| **Thông tin đối tác ZaloPay** | app_id, key1 (ký request tạo đơn), key2 (xác minh callback) và callback_url. |
+| **Thông tin đơn hàng & thiết bị** | orderId/app_trans_id duy nhất, số tiền VND, mô tả đơn, nền tảng gọi (web desktop, mobile web hay native app). |
+| **Cấu hình thời gian hết hạn** | expire_duration_seconds (thường 900 giây = 15 phút) để tự động hủy phiên giao dịch treo. |
+
+## 4. Quy trình thực hiện từng bước
+### Bước 1: Thiết kế giao diện Payment Adapter thống nhất
+  - Định nghĩa interface chung gồm createPayment(), verifyCallback(), queryStatus() và refund() cho cả MoMoAdapter và ZaloPayAdapter.
+  - Ánh xạ mã trạng thái riêng của từng ví về trạng thái chuẩn nội bộ (PENDING, SUCCEEDED, FAILED, EXPIRED, REFUNDED).
+
+### Bước 2: Triển khai tạo giao dịch MoMo AIO v2
+  - Tạo chuỗi rawSignature đúng thứ tự trường quy định của MoMo (accessKey, amount, extraData, ipnUrl, orderId, orderInfo, partnerCode, redirectUrl, requestId, requestType) và ký HMAC-SHA256 bằng secretKey.
+  - Gửi POST đến endpoint /v2/gateway/api/create, nhận về payUrl (web), deeplink (app) hoặc qrCodeUrl để điều hướng khách hàng.
+
+### Bước 3: Triển khai tạo giao dịch ZaloPay v2
+  - Sinh app_trans_id theo định dạng bắt buộc YYMMDD_xxxx (theo múi giờ Việt Nam GMT+7) và nhúng thông tin item/embed_data dạng chuỗi JSON.
+  - Tính mac = HMAC-SHA256(key1, app_id|app_trans_id|app_user|amount|app_time|embed_data|item) và gửi request tạo order_url.
+
+### Bước 4: Xử lý Callback / IPN từ MoMo và ZaloPay
+  - Với MoMo IPN: kiểm tra signature HMAC-SHA256 và resultCode === 0, đối chiếu amount và orderId trong DB trước khi chốt đơn, trả HTTP 204 hoặc 200.
+  - Với ZaloPay Callback: tính lại mac từ trường data bằng key2, so sánh với trường mac gửi lên; nếu hợp lệ và khớp đơn hàng thì trả { return_code: 1, return_message: 'success' }.
+
+### Bước 5: Xử lý Deep-link trên Mobile và Cron đối soát trạng thái
+  - Trên thiết bị di động, ưu tiên mở deeplink (momo:// hoặc zalopay://) kèm universal link fallback để chuyển thẳng sang app ví.
+  - Chạy tác vụ query status sau 5-15 phút cho các giao dịch chưa nhận được callback để đảm bảo đồng bộ trạng thái 100%.
+
+## 5. Công thức & Quy tắc kiểm soát
+- ZaloPay app_trans_id bắt buộc bắt đầu bằng ngày hiện tại GMT+7 theo mẫu YYMMDD_ (ví dụ 261217_ORD1001), tối đa 40 ký tự.
+- ZaloPay dùng 2 khóa tách biệt: key1 để ký request đi, key2 để xác minh callback về; tuyệt đối không dùng nhầm khóa.
+- MoMo yêu cầu response IPN trong thời gian timeout ngắn; chỉ trả HTTP 200/204 sau khi đã ghi nhận trạng thái an toàn vào DB.
+
+## 6. Lỗi thường gặp & Checklist nghiệm thu
+### Lỗi thực tế cần tránh
+- [!] Dùng sai khóa key1 thay cho key2 khi xác minh callback ZaloPay khiến mọi giao dịch hợp lệ đều bị báo sai chữ ký.
+- [!] Sinh app_trans_id theo giờ UTC thay vì GMT+7 khiến giao dịch lúc 00:00 - 07:00 sáng bị ZaloPay từ chối vì sai ngày.
+- [!] Không hỗ trợ fallback từ deeplink sang payUrl trên trình duyệt desktop hoặc thiết bị chưa cài app ví.
+
+### Checklist đầu ra bắt buộc
+- [ ] PaymentService với MoMoAdapter và ZaloPayAdapter hỗ trợ đầy đủ create, callback, query, refund.
+- [ ] Bảng lưu payment_attempts lưu vết requestId, app_trans_id, raw callback và mã lỗi từng ví.
+- [ ] Cấu hình xử lý redirect về ứng dụng (Universal Links / App Links) sau khi thanh toán xong trên mobile.
+- [ ] Bộ test sandbox xác nhận đủ luồng thành công, hủy, hết hạn và hoàn tiền.
